@@ -1,54 +1,87 @@
 use std::{
     borrow::{Borrow, Cow},
-    fmt,
+    cell::Cell,
+    fmt, hash,
     iter::{self, FusedIterator},
-    mem::{self, ManuallyDrop},
     ops, ptr, slice,
+    sync::Arc,
 };
-
-use countme::Count;
 
 use crate::{
-    arc::{Arc, HeaderSlice, ThinArc},
-    green::{GreenElement, GreenElementRef, SyntaxKind},
-    utility_types::static_assert,
-    GreenToken, NodeOrToken, TextRange, TextSize,
+    green::{GreenArena, GreenElement, GreenElementRef, SyntaxKind},
+    GreenToken, GreenTokenData, NodeOrToken, TextRange, TextSize,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct GreenNodeHead {
+/// Child pointer stored inside a green arena.
+#[derive(Clone, Copy)]
+pub(crate) enum GreenChild {
+    Node { rel_offset: TextSize, node: ptr::NonNull<GreenNodeData> },
+    Token { rel_offset: TextSize, token: ptr::NonNull<GreenTokenData> },
+}
+
+/// Internal node data stored inside a green arena.
+pub struct GreenNodeData {
+    pub(crate) arena: ptr::NonNull<GreenArena>,
     kind: SyntaxKind,
     text_len: TextSize,
-    _c: Count<GreenNode>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum GreenChild {
-    Node { rel_offset: TextSize, node: GreenNode },
-    Token { rel_offset: TextSize, token: GreenToken },
-}
-#[cfg(target_pointer_width = "64")]
-static_assert!(mem::size_of::<GreenChild>() == mem::size_of::<usize>() * 2);
-
-type Repr = HeaderSlice<GreenNodeHead, [GreenChild]>;
-type ReprThin = HeaderSlice<GreenNodeHead, [GreenChild; 0]>;
-#[repr(transparent)]
-pub struct GreenNodeData {
-    data: ReprThin,
+    parent: Cell<Option<ptr::NonNull<GreenNodeData>>>,
+    index: Cell<u32>,
+    rel_offset: Cell<TextSize>,
+    children: &'static [GreenChild],
 }
 
 impl PartialEq for GreenNodeData {
     fn eq(&self, other: &Self) -> bool {
-        self.header() == other.header() && self.slice() == other.slice()
+        self.kind() == other.kind()
+            && self.text_len() == other.text_len()
+            && self.slice() == other.slice()
+    }
+}
+
+impl Eq for GreenNodeData {}
+
+impl hash::Hash for GreenNodeData {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.kind().hash(state);
+        self.text_len().hash(state);
+        self.slice().hash(state);
     }
 }
 
 /// Internal node in the immutable tree.
 /// It has other nodes and tokens as children.
-#[derive(Clone, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct GreenNode {
-    ptr: ThinArc<GreenNodeHead, GreenChild>,
+    repr: GreenNodeRepr,
+}
+
+struct GreenNodeRepr {
+    ptr: ptr::NonNull<GreenNodeData>,
+    arena: Arc<GreenArena>,
+}
+
+unsafe impl Send for GreenNode {}
+unsafe impl Sync for GreenNode {}
+
+impl Clone for GreenNode {
+    #[inline]
+    fn clone(&self) -> Self {
+        GreenNode { repr: GreenNodeRepr { ptr: self.repr.ptr, arena: self.repr.arena.clone() } }
+    }
+}
+
+impl PartialEq for GreenNode {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for GreenNode {}
+
+impl hash::Hash for GreenNode {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state)
+    }
 }
 
 impl ToOwned for GreenNodeData {
@@ -56,18 +89,14 @@ impl ToOwned for GreenNodeData {
 
     #[inline]
     fn to_owned(&self) -> GreenNode {
-        unsafe {
-            let green = GreenNode::from_raw(ptr::NonNull::from(self));
-            let green = ManuallyDrop::new(green);
-            GreenNode::clone(&green)
-        }
+        GreenNode::new_subtree(self)
     }
 }
 
 impl Borrow<GreenNodeData> for GreenNode {
     #[inline]
     fn borrow(&self) -> &GreenNodeData {
-        &*self
+        self
     }
 }
 
@@ -90,14 +119,14 @@ impl fmt::Debug for GreenNodeData {
 
 impl fmt::Debug for GreenNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data: &GreenNodeData = &*self;
+        let data: &GreenNodeData = self;
         fmt::Debug::fmt(data, f)
     }
 }
 
 impl fmt::Display for GreenNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data: &GreenNodeData = &*self;
+        let data: &GreenNodeData = self;
         fmt::Display::fmt(data, f)
     }
 }
@@ -113,31 +142,53 @@ impl fmt::Display for GreenNodeData {
 
 impl GreenNodeData {
     #[inline]
-    fn header(&self) -> &GreenNodeHead {
-        &self.data.header
-    }
-
-    #[inline]
     fn slice(&self) -> &[GreenChild] {
-        self.data.slice()
+        self.children
     }
 
     /// Kind of this node.
     #[inline]
     pub fn kind(&self) -> SyntaxKind {
-        self.header().kind
+        self.kind
     }
 
     /// Returns the length of the text covered by this node.
     #[inline]
     pub fn text_len(&self) -> TextSize {
-        self.header().text_len
+        self.text_len
     }
 
     /// Children of this node.
     #[inline]
     pub fn children(&self) -> Children<'_> {
         Children { raw: self.slice().iter() }
+    }
+
+    #[inline]
+    pub(crate) fn parent_ptr(&self) -> Option<ptr::NonNull<GreenNodeData>> {
+        self.parent.get()
+    }
+
+    #[inline]
+    pub(crate) fn index(&self) -> u32 {
+        self.index.get()
+    }
+
+    #[inline]
+    pub(crate) fn rel_offset(&self) -> TextSize {
+        self.rel_offset.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_parent(
+        &self,
+        parent: Option<ptr::NonNull<GreenNodeData>>,
+        index: u32,
+        rel_offset: TextSize,
+    ) {
+        self.parent.set(parent);
+        self.index.set(index);
+        self.rel_offset.set(rel_offset);
     }
 
     pub(crate) fn child_at_range(
@@ -161,22 +212,25 @@ impl GreenNodeData {
         let mut replacement = Some(new_child);
         let children = self.children().enumerate().map(|(i, child)| {
             if i == index {
-                replacement.take().unwrap()
+                replacement.take().expect("replacement should be used exactly once")
             } else {
                 child.to_owned()
             }
         });
         GreenNode::new(self.kind(), children)
     }
+
     #[must_use]
     pub fn insert_child(&self, index: usize, new_child: GreenElement) -> GreenNode {
         // https://github.com/rust-lang/rust/issues/34433
         self.splice_children(index..index, iter::once(new_child))
     }
+
     #[must_use]
     pub fn remove_child(&self, index: usize) -> GreenNode {
         self.splice_children(index..=index, iter::empty())
     }
+
     #[must_use]
     pub fn splice_children<R, I>(&self, range: R, replace_with: I) -> GreenNode
     where
@@ -194,11 +248,7 @@ impl ops::Deref for GreenNode {
 
     #[inline]
     fn deref(&self) -> &GreenNodeData {
-        unsafe {
-            let repr: &Repr = &self.ptr;
-            let repr: &ReprThin = &*(repr as *const Repr as *const ReprThin);
-            mem::transmute::<&ReprThin, &GreenNodeData>(repr)
-        }
+        unsafe { self.repr.ptr.as_ref() }
     }
 }
 
@@ -210,55 +260,127 @@ impl GreenNode {
         I: IntoIterator<Item = GreenElement>,
         I::IntoIter: ExactSizeIterator,
     {
+        let arena = GreenArena::new();
+        let children = children
+            .into_iter()
+            .map(|child| GreenNode::clone_element_into(&arena, child.as_deref()));
+        GreenNode::new_in(&arena, kind, children)
+    }
+
+    pub(crate) fn new_in<I>(arena: &Arc<GreenArena>, kind: SyntaxKind, children: I) -> GreenNode
+    where
+        I: IntoIterator<Item = GreenElement>,
+        I::IntoIter: ExactSizeIterator,
+    {
         let mut text_len: TextSize = 0.into();
-        let children = children.into_iter().map(|el| {
-            let rel_offset = text_len;
-            text_len += el.text_len();
-            match el {
-                NodeOrToken::Node(node) => GreenChild::Node { rel_offset, node },
-                NodeOrToken::Token(token) => GreenChild::Token { rel_offset, token },
-            }
+        let children = children
+            .into_iter()
+            .enumerate()
+            .map(|(index, el)| {
+                let rel_offset = text_len;
+                text_len += el.text_len();
+                match el {
+                    NodeOrToken::Node(node) => {
+                        node.set_parent(None, index as u32, rel_offset);
+                        GreenChild::Node { rel_offset, node: node.ptr() }
+                    }
+                    NodeOrToken::Token(token) => {
+                        token.set_parent(None, index as u32, rel_offset);
+                        GreenChild::Token { rel_offset, token: token.ptr() }
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let children = arena.alloc_slice_copy(&children);
+        let ptr = arena.alloc(GreenNodeData {
+            arena: GreenArena::raw(arena),
+            kind,
+            text_len,
+            parent: Cell::new(None),
+            index: Cell::new(0),
+            rel_offset: Cell::new(0.into()),
+            children,
         });
 
-        let data = ThinArc::from_header_and_iter(
-            GreenNodeHead { kind, text_len: 0.into(), _c: Count::new() },
-            children,
-        );
+        unsafe {
+            for (index, child) in ptr.as_ref().slice().iter().enumerate() {
+                child.set_parent(Some(ptr), index as u32);
+            }
+        }
 
-        // XXX: fixup `text_len` after construction, because we can't iterate
-        // `children` twice.
-        let data = {
-            let mut data = Arc::from_thin(data);
-            Arc::get_mut(&mut data).unwrap().header.text_len = text_len;
-            Arc::into_thin(data)
-        };
+        GreenNode { repr: GreenNodeRepr { ptr, arena: arena.clone() } }
+    }
 
-        GreenNode { ptr: data }
+    pub(crate) fn clone_into(arena: &Arc<GreenArena>, node: &GreenNodeData) -> GreenNode {
+        let children = node.children().map(|child| GreenNode::clone_element_into(arena, child));
+        GreenNode::new_in(arena, node.kind(), children)
+    }
+
+    /// Copies a green subtree into a new bump arena.
+    ///
+    /// Public APIs such as `SyntaxNode::clone_subtree` and
+    /// `GreenNodeData::to_owned` promise an independent tree. Reconstructing a
+    /// handle to the existing data would keep the whole source arena alive,
+    /// even when the user only wants a tiny subtree.
+    pub(crate) fn new_subtree(node: &GreenNodeData) -> GreenNode {
+        let arena = GreenArena::new();
+        GreenNode::clone_into(&arena, node)
     }
 
     #[inline]
-    pub(crate) fn into_raw(this: GreenNode) -> ptr::NonNull<GreenNodeData> {
-        let green = ManuallyDrop::new(this);
-        let green: &GreenNodeData = &*green;
-        ptr::NonNull::from(&*green)
+    pub(crate) fn ptr(&self) -> ptr::NonNull<GreenNodeData> {
+        self.repr.ptr
     }
 
     #[inline]
-    pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<GreenNodeData>) -> GreenNode {
-        let arc = Arc::from_raw(&ptr.as_ref().data as *const ReprThin);
-        let arc = mem::transmute::<Arc<ReprThin>, ThinArc<GreenNodeHead, GreenChild>>(arc);
-        GreenNode { ptr: arc }
+    pub(crate) unsafe fn from_data(ptr: ptr::NonNull<GreenNodeData>) -> GreenNode {
+        GreenNode {
+            repr: GreenNodeRepr { ptr, arena: GreenArena::clone_from_raw(ptr.as_ref().arena) },
+        }
+    }
+
+    fn clone_element_into(arena: &Arc<GreenArena>, element: GreenElementRef<'_>) -> GreenElement {
+        match element {
+            NodeOrToken::Node(node) => GreenNode::clone_into(arena, node).into(),
+            NodeOrToken::Token(token) => GreenToken::clone_into(arena, token).into(),
+        }
+    }
+
+    #[inline]
+    fn set_parent(
+        &self,
+        parent: Option<ptr::NonNull<GreenNodeData>>,
+        index: u32,
+        rel_offset: TextSize,
+    ) {
+        self.parent.set(parent);
+        self.index.set(index);
+        self.rel_offset.set(rel_offset);
+    }
+}
+
+impl GreenToken {
+    #[inline]
+    fn set_parent(
+        &self,
+        parent: Option<ptr::NonNull<GreenNodeData>>,
+        index: u32,
+        rel_offset: TextSize,
+    ) {
+        (**self).set_parent(parent, index, rel_offset);
     }
 }
 
 impl GreenChild {
     #[inline]
-    pub(crate) fn as_ref(&self) -> GreenElementRef {
+    pub(crate) fn as_ref(&self) -> GreenElementRef<'_> {
         match self {
-            GreenChild::Node { node, .. } => NodeOrToken::Node(node),
-            GreenChild::Token { token, .. } => NodeOrToken::Token(token),
+            GreenChild::Node { node, .. } => NodeOrToken::Node(unsafe { node.as_ref() }),
+            GreenChild::Token { token, .. } => NodeOrToken::Token(unsafe { token.as_ref() }),
         }
     }
+
     #[inline]
     pub(crate) fn rel_offset(&self) -> TextSize {
         match self {
@@ -267,10 +389,58 @@ impl GreenChild {
             }
         }
     }
+
     #[inline]
     fn rel_range(&self) -> TextRange {
         let len = self.as_ref().text_len();
         TextRange::at(self.rel_offset(), len)
+    }
+
+    #[inline]
+    fn set_parent(&self, parent: Option<ptr::NonNull<GreenNodeData>>, index: u32) {
+        match self {
+            GreenChild::Node { rel_offset, node } => unsafe {
+                node.as_ref().set_parent(parent, index, *rel_offset);
+            },
+            GreenChild::Token { rel_offset, token } => unsafe {
+                token.as_ref().set_parent(parent, index, *rel_offset);
+            },
+        }
+    }
+}
+
+impl fmt::Debug for GreenChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_ref() {
+            NodeOrToken::Node(node) => f
+                .debug_struct("Node")
+                .field("rel_offset", &self.rel_offset())
+                .field("node", node)
+                .finish(),
+            NodeOrToken::Token(token) => f
+                .debug_struct("Token")
+                .field("rel_offset", &self.rel_offset())
+                .field("token", token)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for GreenChild {
+    fn eq(&self, other: &Self) -> bool {
+        self.rel_offset() == other.rel_offset() && self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for GreenChild {}
+
+impl hash::Hash for GreenChild {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.rel_offset().hash(state);
+        match self.as_ref() {
+            NodeOrToken::Node(node) => node.hash(state),
+            NodeOrToken::Token(token) => token.hash(state),
+        }
     }
 }
 

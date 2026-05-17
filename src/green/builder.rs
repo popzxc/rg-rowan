@@ -1,19 +1,32 @@
 use crate::{
     cow_mut::CowMut,
-    green::{node_cache::NodeCache, GreenElement, GreenNode, SyntaxKind},
+    green::{node_cache::NodeCache, GreenArena, GreenElement, GreenNode, SyntaxKind},
     NodeOrToken,
 };
+use std::sync::Arc;
 
 /// A checkpoint for maybe wrapping a node. See `GreenNodeBuilder::checkpoint` for details.
 #[derive(Clone, Copy, Debug)]
 pub struct Checkpoint(usize);
 
 /// A builder for a green tree.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct GreenNodeBuilder<'cache> {
     cache: CowMut<'cache, NodeCache>,
+    arena: Arc<GreenArena>,
     parents: Vec<(SyntaxKind, usize)>,
     children: Vec<(u64, GreenElement)>,
+}
+
+impl Default for GreenNodeBuilder<'_> {
+    fn default() -> Self {
+        GreenNodeBuilder {
+            cache: CowMut::default(),
+            arena: GreenArena::new(),
+            parents: Vec::new(),
+            children: Vec::new(),
+        }
+    }
 }
 
 impl GreenNodeBuilder<'_> {
@@ -27,6 +40,7 @@ impl GreenNodeBuilder<'_> {
     pub fn with_cache(cache: &mut NodeCache) -> GreenNodeBuilder<'_> {
         GreenNodeBuilder {
             cache: CowMut::Borrowed(cache),
+            arena: GreenArena::new(),
             parents: Vec::new(),
             children: Vec::new(),
         }
@@ -35,7 +49,7 @@ impl GreenNodeBuilder<'_> {
     /// Adds new token to the current branch.
     #[inline]
     pub fn token(&mut self, kind: SyntaxKind, text: &str) {
-        let (hash, token) = self.cache.token(kind, text);
+        let (hash, token) = self.cache.token(&self.arena, kind, text);
         self.children.push((hash, token.into()));
     }
 
@@ -51,7 +65,7 @@ impl GreenNodeBuilder<'_> {
     #[inline]
     pub fn finish_node(&mut self) {
         let (kind, first_child) = self.parents.pop().unwrap();
-        let (hash, node) = self.cache.node(kind, &mut self.children, first_child);
+        let (hash, node) = self.cache.node(&self.arena, kind, &mut self.children, first_child);
         self.children.push((hash, node.into()));
     }
 
